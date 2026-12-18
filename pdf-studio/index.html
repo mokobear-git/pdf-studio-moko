@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PDF工房</title>
+<meta name="claude:search" content="ブラウザだけで動くPDFの閲覧・編集アプリ。PDFを開いてテキストや画像の追加・修正、注釈やスタンプ、フォーム入力、ページの結合・分割・並べ替え・回転・削除ができる。Word・Excel・PowerPoint・画像・HTMLとの相互変換、OCRによる検索可能化、2つのPDFの差分比較、レビュー用リンク共有にも対応。Acrobatのような白黒基調のデスクトップ型ツール画面。">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;500;700&family=Noto+Sans+JP:wght@400;500;700&display=swap">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M5 2h10l5 5v15H5z" fill="none" stroke="currentColor" stroke-width="2"/><path d="M15 2v5h5" fill="none" stroke="currentColor" stroke-width="2"/></svg><b>PDF工房</b></div>
+  <div class="file">
+    <button id="bOpen" title="PDF・Word・Excel・PowerPoint・画像・HTMLを開く">開く</button>
+    <button id="bAdd" title="今の文書の末尾にファイルを結合">結合</button>
+    <span id="docName" class="docname">読み込み中…</span>
+  </div>
+  <nav class="modes" id="modes">
+    <button data-m="edit" class="on">編集</button>
+    <button data-m="org">整理</button>
+    <button data-m="conv">変換</button>
+    <button data-m="diff">比較</button>
+  </nav>
+  <div class="right">
+    <button id="bUndo" title="元に戻す (Ctrl+Z)">↶</button>
+    <button id="bRedo" title="やり直す (Ctrl+Y)">↷</button>
+    <button id="bSave" class="primary">PDFを保存</button>
+  </div>
+  <input type="file" id="fOpen" hidden accept=".pdf,.docx,.xlsx,.xls,.csv,.pptx,.html,.htm,image/*">
+  <input type="file" id="fAdd" hidden multiple accept=".pdf,.docx,.xlsx,.xls,.csv,.pptx,.html,.htm,image/*">
+  <input type="file" id="fImg" hidden accept="image/*">
+</header>
+
+<div class="bar" id="toolbar">
+  <div class="tools" id="tools">
+    <button data-t="select" class="on" title="選択・移動 (V)">選択</button>
+    <button data-t="text" title="テキストを追加 (T)">テキスト</button>
+    <button data-t="edittext" title="既存のテキストをクリックして修正 (E)">文字修正</button>
+    <button data-t="image" title="画像を追加">画像</button>
+    <button data-t="highlight" title="ハイライト (H)">ハイライト</button>
+    <button data-t="whiteout" title="白で塗りつぶして消す">白塗り</button>
+    <button data-t="box" title="枠で囲む">枠</button>
+    <button data-t="ink" title="手書き (P)">ペン</button>
+    <button data-t="stamp" title="スタンプ">スタンプ</button>
+    <button data-t="sign" title="署名を書いて配置">署名</button>
+    <button data-t="note" title="付箋コメント (C)">コメント</button>
+  </div>
+  <div class="opts" id="opts">
+    <label>色 <input type="color" id="oColor" value="#d01c1c"></label>
+    <label>サイズ <input type="range" id="oSize" min="6" max="48" value="14"><span id="oSizeV">14</span></label>
+    <select id="oStamp" aria-label="スタンプの種類">
+      <option>承認</option><option>確認済</option><option>却下</option><option>社外秘</option><option>至急</option><option>DRAFT</option><option>APPROVED</option>
+    </select>
+    <button id="oDel" title="選択中の注釈を削除 (Delete)">削除</button>
+  </div>
+  <div class="zoom">
+    <button id="zOut" title="縮小">−</button>
+    <button id="zFit" title="幅に合わせる"><span id="zVal">100%</span></button>
+    <button id="zIn" title="拡大">＋</button>
+    <span id="pgInfo" class="pginfo"></span>
+    <button id="bPanel" class="mob" title="サイドパネル">パネル</button>
+  </div>
+</div>
+
+<main id="main">
+  <aside class="thumbs" id="thumbsPane">
+    <div class="orgbar">
+      <button id="aRotL" title="選択ページを左に回転">⟲</button>
+      <button id="aRotR" title="選択ページを右に回転">⟳</button>
+      <button id="aDel" title="選択ページを削除">削除</button>
+      <button id="aExt" title="選択ページを別PDFに抽出">抽出</button>
+      <button id="aBlank" title="白紙ページを挿入">白紙</button>
+      <button id="aSplit" title="範囲や枚数で分割">分割</button>
+    </div>
+    <div class="tlist" id="tlist"></div>
+  </aside>
+
+  <section class="view" id="view">
+    <div class="pages" id="pages"></div>
+    <div class="grid" id="grid" hidden></div>
+    <div class="conv" id="conv" hidden></div>
+    <div class="diff" id="diff" hidden></div>
+  </section>
+
+  <aside class="panel" id="panel">
+    <nav class="ptabs" id="ptabs">
+      <button data-p="search" class="on">検索</button>
+      <button data-p="notes">コメント</button>
+      <button data-p="form">フォーム</button>
+      <button data-p="ocr">OCR</button>
+      <button data-p="share">共有</button>
+    </nav>
+    <div class="pbody">
+      <section data-p="search">
+        <input id="q" type="search" placeholder="文書内を検索" autocomplete="off">
+        <p class="hint" id="qInfo">テキストとOCR結果から探します。</p>
+        <ol class="results" id="qRes"></ol>
+      </section>
+      <section data-p="notes" hidden>
+        <p class="hint">「コメント」ツールでページをクリックすると付箋を貼れます。保存したPDFでは注釈として残ります。</p>
+        <ol class="notes" id="noteList"></ol>
+      </section>
+      <section data-p="form" hidden>
+        <p class="hint" id="formInfo">入力欄はページ上でも直接入力できます。</p>
+        <div id="formList"></div>
+      </section>
+      <section data-p="ocr" hidden>
+        <p class="hint">スキャンPDFや画像の文字を読み取り、検索できるようにします。保存時には見えない文字層として埋め込みます。</p>
+        <label class="row">対象 <select id="ocrScope"><option value="cur">表示中のページ</option><option value="all">すべてのページ</option><option value="notext">文字のないページだけ</option></select></label>
+        <label class="row">読み取り方式 <select id="ocrEngine"></select></label>
+        <button id="ocrRun" class="wide">OCRを実行</button>
+        <div id="ocrOut" class="ocrout"></div>
+      </section>
+      <section data-p="share" hidden>
+        <div id="shareBody"></div>
+      </section>
+    </div>
+  </aside>
+</main>
+
+<div class="busy" id="busy" hidden><div class="bx"><p id="busyMsg">処理中…</p><div class="pbar"><i id="busyBar"></i></div><button id="busyStop" hidden>中止</button></div></div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<dialog id="dlg"><form method="dialog" id="dlgForm"><h2 id="dlgT"></h2><div id="dlgB"></div><div class="dlgbtn"><button value="cancel" id="dlgNo">キャンセル</button><button value="ok" id="dlgOk" class="primary">OK</button></div></form></dialog>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<script src="core.js"></script>
+<script src="convert.js"></script>
+<script src="extras.js"></script>
+</body>
+</html>

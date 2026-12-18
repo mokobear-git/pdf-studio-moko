@@ -1,0 +1,7 @@
+# This folder also holds an unrelated tool; only PDF工房 is tracked.
+/動画モザイクツール/
+/動画モザイクツール.exe
+/_internal/
+.claude/settings.local.json
+Thumbs.db
+desktop.ini
