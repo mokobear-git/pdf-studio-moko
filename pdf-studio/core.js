@@ -85,13 +85,20 @@ async function openPdfBytes(bytes, name) {
   const doc = await pdfjsLib.getDocument({ data: bytes.slice(), cMapUrl: PDFJS_CDN + 'cmaps/', cMapPacked: true, standardFontDataUrl: PDFJS_CDN + 'standard_fonts/' }).promise;
   return doc;
 }
-async function addSource(bytes, name) {
+async function addSource(bytes, name, openedPdf) {
   bytes = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-  const pdf = await openPdfBytes(bytes, name);
+  const pdf = openedPdf || await openPdfBytes(bytes, name);
   const src = { id: S.srcs.length, bytes, pdf, name, txt: [] };
   S.srcs.push(src);
-  const pages = [];
-  for (let i = 0; i < pdf.numPages; i++) {
+  // pages are read in parallel batches (sequential awaits made big files slow to open)
+  const pages = new Array(pdf.numPages);
+  const BATCH = 12;
+  for (let b = 0; b < pdf.numPages; b += BATCH) {
+    const n = Math.min(BATCH, pdf.numPages - b);
+    await Promise.all(Array.from({ length: n }, (_, k) => readPage(b + k)));
+  }
+  return pages;
+  async function readPage(i) {
     const pg = await pdf.getPage(i + 1);
     const vp = pg.getViewport({ scale: 1 });
     const p = { id: uid(), src: src.id, idx: i, rot: 0, w: vp.width, h: vp.height, r0: pg.rotate || 0, view: pg.view.slice(), objs: [], ocr: null, fields: [] };
@@ -113,9 +120,8 @@ async function addSource(bytes, name) {
         return f;
       });
     } catch (e) { console.warn(e); }
-    pages.push(p);
+    pages[i] = p;
   }
-  return pages;
 }
 function resetDoc() {
   S.srcs.forEach(s => s.pdf.destroy && s.pdf.destroy());
@@ -124,9 +130,9 @@ function resetDoc() {
 }
 async function loadAsNew(bytes, name) {
   bytes = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-  (await openPdfBytes(bytes)).destroy(); // validate before discarding the open document
+  const pdf = await openPdfBytes(bytes); // open once; a failure here leaves the current document untouched
   resetDoc(); S.name = name;
-  S.pages = await addSource(bytes, name);
+  S.pages = await addSource(bytes, name, pdf);
   S.fit = true; $('#docName').textContent = name; renderAll(); scrollToPage(0, true);
   indexText();
 }
@@ -171,26 +177,64 @@ function renderAll() {
   if (S.fit) S.zoom = fitZoom();
   $('#zVal').textContent = Math.round(S.zoom * 100) + '%';
   if (S.cur >= S.pages.length) S.cur = Math.max(0, S.pages.length - 1);
-  rendered.clear();
+  rendered.clear(); visible.clear();
   io.disconnect();
   pagesEl.innerHTML = S.pages.map((p, i) => {
     const [dw, dh] = dispDims(p);
     return `<div class="pg" data-id="${p.id}" style="width:${dw * S.zoom}px;height:${dh * S.zoom}px"><span class="pnum">${i + 1}</span>
       <div class="pi" style="width:${p.w * S.zoom}px;height:${p.h * S.zoom}px;transform:translate(-50%,-50%) rotate(${p.rot}deg)">
       <canvas></canvas><div class="tl"></div><div class="hl"></div><div class="fm"></div><div class="ov"></div></div></div>`;
-  }).join('') || `<p class="hint" style="margin-top:20vh">PDFを開くか、ここにファイルをドロップしてください。</p>`;
+  }).join('') || `<div class="empty"><svg viewBox="0 0 24 24" width="44" height="44" aria-hidden="true"><path d="M5 2h10l5 5v15H5z" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M15 2v5h5" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>
+      <p><b>ファイルを開いてください</b></p><p class="hint">PDF・Word・Excel・PowerPoint・画像・HTMLに対応しています。<br>ここにファイルをドラッグ＆ドロップしても開けます。</p>
+      <button type="button" class="primary" data-empty="open">ファイルを開く</button><button type="button" class="linkish" data-empty="sample">サンプルで試す</button></div>`;
   $$('.pg').forEach(el => io.observe(el));
   S.pages.forEach(p => { drawOv(p); drawForm(p); });
   renderThumbs(); renderNotes(); renderFormPanel(); updPgInfo();
   if (S.mode === 'org') renderGrid();
   hiliteSearch && hiliteSearch();
 }
-const io = new IntersectionObserver(es => es.forEach(e => { if (e.isIntersecting) renderPage(e.target.dataset.id); }), { root: view, rootMargin: '600px 0px' });
+pagesEl.addEventListener('click', async e => {
+  const a = e.target.closest('[data-empty]')?.dataset.empty; if (!a) return;
+  if (a === 'open') $('#fOpen').click();
+  else { busy('サンプルを作成中…'); try { await loadSample(); } catch (er) { console.error(er); toast('サンプルを作れませんでした: ' + er.message, 6000); } done(); }
+});
+// Page renders go through a small queue: the page nearest the middle of the view is drawn first,
+// so the page you are looking at appears before the ones merely near the edge (a heavy scanned page no longer delays it).
+const visible = new Set(); let renderingN = 0;
+const io = new IntersectionObserver(es => { es.forEach(e => { const id = e.target.dataset.id; if (e.isIntersecting) visible.add(id); else visible.delete(id); }); pumpRender(); }, { root: view, rootMargin: '600px 0px' });
+const thumbQ = [];
+const renderIdle = () => renderingN === 0 && !thumbQ.length && ![...visible].some(id => !rendered.has(id));
+function pumpRender() {
+  while (renderingN < 1) { // one worker: parallel jobs only delay the page you are looking at
+    const mid = view.getBoundingClientRect().top + view.clientHeight / 2;
+    let best = null, bd = Infinity;
+    for (const id of visible) {
+      const el = elById(id); if (!el || rendered.has(id)) continue;
+      const r = el.getBoundingClientRect(), d = r.top <= mid && r.bottom >= mid ? -1 : Math.min(Math.abs(r.top - mid), Math.abs(r.bottom - mid));
+      if (d < bd) { bd = d; best = id; }
+    }
+    let job;
+    if (best != null) job = renderPage(best);
+    else { // page view is up to date: spend idle time on sidebar thumbnails
+      let el; while ((el = thumbQ.shift()) && !el.isConnected);
+      if (!el) return; job = drawThumb(el);
+    }
+    renderingN++;
+    job.catch(e => console.warn(e)).finally(() => { renderingN--; pumpRender(); });
+  }
+}
 const pgById = id => S.pages.find(p => p.id === id);
 const elById = id => pagesEl.querySelector(`.pg[data-id="${id}"]`);
 async function renderPage(id) {
   const p = pgById(id), el = elById(id); if (!p || !el) return;
-  const scale = S.zoom * Math.min(2, window.devicePixelRatio || 1);
+  // Supersample: at least 2x the CSS size (and the screen's pixel ratio), so text stays sharp
+  // even at dpr 1 and after browser downscaling; capped so huge zooms don't exhaust memory.
+  const dpr = window.devicePixelRatio || 1, MAXPX = 20e6, MAXSIDE = 12000;
+  let q = Math.max(2, Math.min(3, dpr));
+  const cssW = p.w * S.zoom, cssH = p.h * S.zoom;
+  q = Math.min(q, Math.sqrt(MAXPX / (cssW * cssH)), MAXSIDE / Math.max(cssW, cssH));
+  q = Math.max(q, Math.min(dpr, 1.5), 1);
+  const scale = S.zoom * q;
   if (rendered.get(id) === scale) return; rendered.set(id, scale);
   const pg = await S.srcs[p.src].pdf.getPage(p.idx + 1);
   const vp = pg.getViewport({ scale });
@@ -298,15 +342,97 @@ function setField(k, el, soft) {
 /* ---------- tools & pointer interaction ---------- */
 function setTool(t) {
   if (t === 'image') { $('#fImg').click(); return; }
-  if (t === 'sign') { signDialog(); return; }
   S.tool = t;
   document.body.className = document.body.className.replace(/\bt-\S+/g, '').trim() + ' t-' + t;
   $$('#tools button').forEach(b => b.classList.toggle('on', b.dataset.t === t));
-  $('#oStamp').hidden = t !== 'stamp';
+  $('#oHl').hidden = t !== 'highlight';
+  $('#oErase').hidden = t !== 'eraser';
+  $('#oPen').hidden = !['ink', 'text', 'box'].includes(t);
+  $('#oWo').hidden = t !== 'whiteout';
+  syncPenPal();
+  $('#oColorL').hidden = t === 'highlight' || t === 'eraser' || t === 'whiteout';
+  if (t !== 'eraser') $$('.ecur').forEach(c => c.remove());
   if (t !== 'select') selectObj(null);
   hideRangeBar();
 }
 $('#tools').onclick = e => { const b = e.target.closest('button'); if (b) setTool(b.dataset.t); };
+/* highlight colour palette */
+let hlColor = '#ffe600';
+try { hlColor = localStorage.getItem('pdfk-hl') || hlColor; } catch (e) { }
+const isHl = o => o && o.t === 'rect' && !o.stroke && o.fill !== '#ffffff' && (o.op ?? 1) < 1;
+const isWo = o => !!o && o.t === 'rect' && !o.stroke && (o.op ?? 1) >= 1; // 白塗り (any opaque fill colour)
+/* white-out colour palette */
+let woColor = '#ffffff';
+try { woColor = localStorage.getItem('pdfk-wo') || woColor; } catch (e) { }
+function setWoColor(c) {
+  woColor = c; try { localStorage.setItem('pdfk-wo', c); } catch (e) { }
+  $$('#oWo button').forEach(b => b.classList.toggle('on', b.dataset.c === c));
+}
+setWoColor(woColor);
+$('#oWo').onclick = e => {
+  const b = e.target.closest('button'); if (!b) return;
+  setWoColor(b.dataset.c);
+  const p = selPage(); const idx = selIdx().filter(i => isWo(p?.objs[i]));
+  if (p && idx.length) { mark(); idx.forEach(i => p.objs[i].fill = woColor); changed(p); }
+};
+function setHlColor(c) {
+  hlColor = c; try { localStorage.setItem('pdfk-hl', c); } catch (e) { }
+  $$('#oHl button').forEach(b => b.classList.toggle('on', b.dataset.c === c));
+}
+setHlColor(hlColor);
+$('#oHl').onclick = e => {
+  const b = e.target.closest('button'); if (!b) return;
+  setHlColor(b.dataset.c);
+  // recolour selected highlights, if any
+  const p = selPage(); const idx = selIdx().filter(i => isHl(p?.objs[i]));
+  if (p && idx.length) { mark(); idx.forEach(i => p.objs[i].fill = hlColor); changed(p); }
+};
+/* pen colour palette: sets the colour picker (and recolours a selected stroke) */
+const syncPenPal = () => { const c = $('#oColor').value.toLowerCase(); $$('#oPen button').forEach(b => b.classList.toggle('on', b.dataset.c === c)); };
+$('#oPen').onclick = e => {
+  const b = e.target.closest('button'); if (!b) return;
+  $('#oColor').value = b.dataset.c; $('#oColor').dispatchEvent(new Event('input'));
+};
+$('#oColor').addEventListener('input', syncPenPal);
+/* eraser: removes ink near the pointer (partially, or whole strokes) */
+const eraseR = p => (+$('#oSize').value * 0.5) / p.h; // radius as a fraction of page height
+function eraseAt(p, u, v) {
+  const r = eraseR(p), rw = r * p.h / p.w; // radius in normalized x / y
+  const near = q => ((q[0] - u) / rw) ** 2 + ((q[1] - v) / r) ** 2 <= 1;
+  const whole = $('#oErase').value === 'stroke';
+  let hit = false; const out = [];
+  for (const o of p.objs) {
+    if (o.t !== 'ink') { out.push(o); continue; }
+    const b = objBox(p, o);
+    if (u + rw < b.x || u - rw > b.x + b.w || v + r < b.y || v - r > b.y + b.h) { out.push(o); continue; }
+    // densify so long straight segments can be cut too
+    const pts = [];
+    o.pts.forEach((q, k) => {
+      if (k) { const a = o.pts[k - 1], n = Math.ceil(Math.hypot((q[0] - a[0]) / rw, (q[1] - a[1]) / r) * 3); for (let s = 1; s < n; s++) pts.push([a[0] + (q[0] - a[0]) * s / n, a[1] + (q[1] - a[1]) * s / n]); }
+      pts.push(q);
+    });
+    if (!pts.some(near)) { out.push(o); continue; }
+    hit = true; if (whole) continue;
+    let seg = [];
+    const flush = () => { if (seg.length > 1) out.push({ ...o, pts: simplify(seg) }); seg = []; };
+    for (const q of pts) { if (near(q)) flush(); else seg.push(q); }
+    flush();
+  }
+  if (hit) p.objs = out;
+  return hit;
+}
+function eraserCursor(pgEl, p, e) {
+  let c = pgEl.querySelector('.ecur');
+  if (!c) { $$('.ecur').forEach(x => x.remove()); c = document.createElement('div'); c.className = 'ecur'; pgEl.appendChild(c); }
+  const rc = pgEl.getBoundingClientRect(), d = eraseR(p) * p.h * S.zoom * 2;
+  Object.assign(c.style, { left: e.clientX - rc.left + 'px', top: e.clientY - rc.top + 'px', width: d + 'px', height: d + 'px' });
+}
+pagesEl.addEventListener('pointermove', e => {
+  if (S.tool !== 'eraser') return;
+  const pgEl = e.target.closest('.pg'); if (!pgEl) { $$('.ecur').forEach(x => x.remove()); return; }
+  eraserCursor(pgEl, pgById(pgEl.dataset.id), e);
+});
+pagesEl.addEventListener('pointerleave', () => $$('.ecur').forEach(x => x.remove()));
 $('#oSize').oninput = () => { $('#oSizeV').textContent = $('#oSize').value; const o = selObj(); if (o) { if (o.t === 'text') { mark(); o.fs = +$('#oSize').value / selPage().h; changed(selPage()); } else if (o.t === 'ink') { mark(); o.lw = +$('#oSize').value / 6 / selPage().h; changed(selPage()); } } };
 $('#oColor').oninput = () => { const o = selObj(); if (o && ['text', 'ink', 'stamp'].includes(o.t)) { mark(); o.color = $('#oColor').value; changed(selPage()); } else if (o && o.t === 'rect' && o.stroke) { mark(); o.stroke = $('#oColor').value; changed(selPage()); } };
 $('#oDel').onclick = () => delSel();
@@ -325,6 +451,11 @@ function selectObj(pid, i) {
   if (prev) drawOv(prev);
   const p = selPage(); if (p && p !== prev) drawOv(p); else if (p) drawOv(p);
   const o = selObj();
+  if (isHl(o)) setHlColor(o.fill);
+  const coloured = o && (o.t === 'ink' || o.t === 'text' || (o.t === 'rect' && o.stroke));
+  if (isWo(o)) setWoColor(o.fill);
+  if (S.tool === 'select') { $('#oHl').hidden = !isHl(o); $('#oPen').hidden = !coloured; $('#oWo').hidden = !isWo(o); }
+  if (coloured) { $('#oColor').value = o.t === 'rect' ? o.stroke : o.color; syncPenPal(); }
   if (o && o.t === 'text') { $('#oSize').value = Math.round(o.fs * p.h); $('#oSizeV').textContent = $('#oSize').value; $('#oColor').value = o.color; }
 }
 function delSel() {
@@ -364,7 +495,7 @@ function showRangeBar(p, pgEl, r, text, idxs) {
   bar.onclick = async e => {
     const a = e.target.closest('button')?.dataset.a; if (!a) return;
     if (a === 'copy') { try { await navigator.clipboard.writeText(text); toast('コピーしました'); } catch (er) { toast('コピーできませんでした'); } return; }
-    if (a === 'hl' || a === 'wo') { mark(); p.objs.push(a === 'hl' ? { t: 'rect', ...r, fill: '#ffe600', op: 0.4 } : { t: 'rect', ...r, fill: '#ffffff', op: 1 }); S.osel = null; S.msel = null; changed(p); }
+    if (a === 'hl' || a === 'wo') { mark(); p.objs.push(a === 'hl' ? { t: 'rect', ...r, fill: hlColor, op: 0.4 } : { t: 'rect', ...r, fill: woColor, op: 1 }); S.osel = null; S.msel = null; changed(p); }
     if (a === 'del') { delSel(); }
     hideRangeBar();
   };
@@ -427,13 +558,14 @@ pagesEl.addEventListener('pointerdown', e => {
     mark(); p.objs.push({ t: 'note', x: u, y: v, text: '', author: reviewerName(), time: Date.now() }); changed(p);
     openNote(p.id, p.objs.length - 1, true); return;
   }
-  if (t === 'stamp') {
-    mark(); const label = $('#oStamp').value; const w = Math.min(0.32, 0.04 + label.length * 0.028);
-    p.objs.push({ t: 'stamp', x: u - w / 2, y: v - 0.025, w, h: 0.05 * (p.w / p.h) * 1.1, label, color: $('#oColor').value }); changed(p); setTool('select'); selectObj(p.id, p.objs.length - 1); return;
-  }
   if (['highlight', 'whiteout', 'box'].includes(t)) {
     const d = document.createElement('div'); d.className = 'draft'; pgEl.querySelector('.pi').appendChild(d);
     drag = { kind: 'rect', p, pgEl, u0: u, v0: v, d }; pgEl.setPointerCapture(e.pointerId); e.preventDefault(); return;
+  }
+  if (t === 'eraser') {
+    drag = { kind: 'erase', p, pgEl, before: snap(), hit: false };
+    if (eraseAt(p, u, v)) { drag.hit = true; drawOv(p); }
+    pgEl.setPointerCapture(e.pointerId); e.preventDefault(); return;
   }
   if (t === 'ink') {
     drag = { kind: 'ink', p, pgEl, pts: [[u, v]] };
@@ -467,6 +599,8 @@ pagesEl.addEventListener('pointermove', e => {
     const x = Math.min(u, drag.u0), y = Math.min(v, drag.v0), w = Math.abs(u - drag.u0), h = Math.abs(v - drag.v0);
     Object.assign(drag.d.style, { left: x * 100 + '%', top: y * 100 + '%', width: w * 100 + '%', height: h * 100 + '%' });
     drag.r = { x, y, w, h };
+  } else if (drag.kind === 'erase') {
+    if (eraseAt(p, u, v)) { drag.hit = true; drawOv(p); }
   } else if (drag.kind === 'ink') {
     drag.pts.push([u, v]);
     drag.path.setAttribute('d', drag.pts.map((q, k) => (k ? 'L' : 'M') + (q[0] * W).toFixed(1) + ' ' + (q[1] * H).toFixed(1)).join(''));
@@ -483,10 +617,14 @@ pagesEl.addEventListener('pointerup', e => {
     textInRect(p, r).then(text => showRangeBar(p, d.pgEl, r, text, idxs));
     return;
   }
+  if (d.kind === 'erase') {
+    if (d.hit) { hist.u.push(d.before); if (hist.u.length > 60) hist.u.shift(); hist.r.length = 0; updUndo(); changed(p); }
+    return;
+  }
   if (d.kind === 'rect') {
     d.d.remove(); const r = d.r; if (!r || r.w < 0.004 || r.h < 0.003) return;
     mark();
-    const o = S.tool === 'highlight' ? { t: 'rect', ...r, fill: '#ffe600', op: 0.4 } : S.tool === 'whiteout' ? { t: 'rect', ...r, fill: '#ffffff', op: 1 } : { t: 'rect', ...r, stroke: $('#oColor').value, fill: 'none' };
+    const o = S.tool === 'highlight' ? { t: 'rect', ...r, fill: hlColor, op: 0.4 } : S.tool === 'whiteout' ? { t: 'rect', ...r, fill: woColor, op: 1 } : { t: 'rect', ...r, stroke: $('#oColor').value, fill: 'none' };
     p.objs.push(o); changed(p);
   } else if (d.kind === 'ink') {
     if (d.pts.length < 2) { drawOv(p); return; }
@@ -533,27 +671,6 @@ async function placeImage(url, widthFrac = 0.4) {
   mark(); p.objs.push({ t: 'img', id, x: 0.5 - w / 2, y: Math.max(0.05, 0.4 - h / 2), w, h }); changed(p);
   setTool('select'); selectObj(p.id, p.objs.length - 1); toast('画像を配置しました。ドラッグで移動、右下の点で拡大縮小できます。');
 }
-function signDialog() {
-  dialog('署名を書く', `<p class="hint">枠の中にマウスや指で署名を書いてください。</p><canvas class="sigpad" id="sigpad"></canvas><label>線の色 <select id="sigCol"><option value="#111111">黒</option><option value="#1a3fb0">青</option></select></label>`, {
-    ok: '配置する', onOpen: b => {
-      const c = b.querySelector('#sigpad'); const r = c.getBoundingClientRect(); c.width = r.width * 2; c.height = r.height * 2;
-      const x = c.getContext('2d'); x.lineWidth = 5; x.lineCap = x.lineJoin = 'round'; let dn = false;
-      const pt = e => { const q = c.getBoundingClientRect(); return [(e.clientX - q.left) * 2, (e.clientY - q.top) * 2]; };
-      c.onpointerdown = e => { dn = true; c.setPointerCapture(e.pointerId); x.strokeStyle = b.querySelector('#sigCol').value; x.beginPath(); x.moveTo(...pt(e)); c._used = true; };
-      c.onpointermove = e => { if (dn) { x.lineTo(...pt(e)); x.stroke(); } };
-      c.onpointerup = () => dn = false;
-    }
-  }).then(b => {
-    if (!b) return; const c = b.querySelector('#sigpad'); if (!c._used) return;
-    const url = trimCanvas(c); placeImage(url, 0.25);
-  });
-}
-function trimCanvas(c) {
-  const x = c.getContext('2d'), d = x.getImageData(0, 0, c.width, c.height).data; let a = c.width, b = c.height, r = 0, t = 0;
-  for (let y = 0; y < c.height; y++) for (let i = 0; i < c.width; i++) if (d[(y * c.width + i) * 4 + 3]) { a = Math.min(a, i); r = Math.max(r, i); b = Math.min(b, y); t = Math.max(t, y); }
-  const o = document.createElement('canvas'); o.width = r - a + 12; o.height = t - b + 12; o.getContext('2d').drawImage(c, a - 6, b - 6, o.width, o.height, 0, 0, o.width, o.height);
-  return o.toDataURL('image/png');
-}
 
 /* ---------- notes (comments) ---------- */
 function reviewerName() { try { return localStorage.getItem('pdfk-name') || ''; } catch (e) { return ''; } }
@@ -587,11 +704,14 @@ function openNote(pid, i, focus) {
 /* ---------- thumbnails & organizing ---------- */
 const thumbCache = new Map();
 function thumbHTML(p, i) {
-  return `<div class="th${S.sel.has(p.id) ? ' sel' : ''}${i === S.cur ? ' cur' : ''}" draggable="true" data-id="${p.id}" tabindex="0"><div class="tw"><canvas style="transform:rotate(${p.rot}deg)"></canvas></div><div class="tn">${i + 1}${S.srcs.length > 1 ? ' · ' + esc(baseName(S.srcs[p.src].name)).slice(0, 14) : ''}</div><div class="tb"><button data-a="l" title="左に回転">⟲</button><button data-a="r" title="右に回転">⟳</button><button data-a="x" title="削除">✕</button></div></div>`;
+  return `<div class="th${S.sel.has(p.id) ? ' sel' : ''}${i === S.cur ? ' cur' : ''}" draggable="true" data-id="${p.id}" tabindex="0"><div class="tw"><canvas style="transform:rotate(${p.rot}deg);aspect-ratio:${p.w}/${p.h};width:${Math.min(100, p.w / p.h * 110)}%"></canvas></div><div class="tn">${i + 1}${S.srcs.length > 1 ? ' · ' + esc(baseName(S.srcs[p.src].name)).slice(0, 14) : ''}</div><div class="tb"><button data-a="l" title="左に回転">⟲</button><button data-a="r" title="右に回転">⟳</button><button data-a="x" title="削除">✕</button></div></div>`;
 }
+// Thumbnails are drawn only when they scroll near view (opening a long PDF no longer renders every page up front)
+const thumbIO = new IntersectionObserver(es => { es.forEach(e => { if (e.isIntersecting) { thumbIO.unobserve(e.target); thumbQ.push(e.target); } }); pumpRender(); }, { root: $('#tlist'), rootMargin: '400px 0px' });
 function renderThumbs() {
+  thumbIO.disconnect(); thumbQ.length = 0;
   $('#tlist').innerHTML = S.pages.map(thumbHTML).join('');
-  $$('#tlist .th').forEach(el => drawThumb(el));
+  $$('#tlist .th').forEach(el => thumbIO.observe(el));
 }
 function renderGrid() {
   const g = $('#grid'); g.innerHTML = S.pages.map(thumbHTML).join('');
@@ -599,12 +719,48 @@ function renderGrid() {
 }
 async function drawThumb(el, k = 1) {
   const p = pgById(el.dataset.id); if (!p) return;
-  const cv = el.querySelector('canvas'); const s = (k * 140) / Math.max(p.w, p.h);
+  const cv = el.querySelector('canvas');
+  const side = !!el.closest('#tlist'); // sidebar thumbnails follow the sidebar width
+  if (side) k = Math.max(1, Math.round(($('#tlist').clientWidth - 40) / 140 * 4) / 4);
+  const s = (k * 140) / Math.max(p.w, p.h);
   const key = p.id + ':' + k + ':' + p.objs.length + ':' + JSON.stringify(p.objs).length;
   let c = thumbCache.get(key);
-  if (!c) { c = await renderPageImage(p, s * (window.devicePixelRatio > 1 ? 1.5 : 1), { noRot: true }); thumbCache.set(key, c); }
-  cv.width = c.width; cv.height = c.height; cv.style.width = p.w * s + 'px'; cv.getContext('2d').drawImage(c, 0, 0);
+  if (!c) { c = await renderPageImage(p, s * Math.max(2, Math.min(3, window.devicePixelRatio || 1) * 1.5), { noRot: true }); thumbCache.set(key, c); }
+  cv.width = c.width; cv.height = c.height; cv.style.width = side ? Math.min(100, p.w / p.h * 110) + '%' : p.w * s + 'px'; cv.getContext('2d').drawImage(c, 0, 0);
 }
+/* sidebar widths: drag the edges, double-click to reset; remembered in this browser */
+(() => {
+  const main = $('#main'), DEF = { L: 184, R: 300 }, LIM = { L: [120, 480], R: [220, 640] };
+  const keyOf = s => 'pdfk-w' + s;
+  const apply = (s, w) => {
+    const other = s === 'L' ? (parseFloat(main.style.getPropertyValue('--rw')) || DEF.R) : (parseFloat(main.style.getPropertyValue('--lw')) || DEF.L);
+    const maxByView = main.clientWidth - other - 320; // keep room for the page view
+    w = Math.round(Math.max(LIM[s][0], Math.min(LIM[s][1], maxByView, w)));
+    main.style.setProperty(s === 'L' ? '--lw' : '--rw', w + 'px'); return w;
+  };
+  for (const s of ['L', 'R']) { try { const v = +localStorage.getItem(keyOf(s)); if (v) main.style.setProperty(s === 'L' ? '--lw' : '--rw', v + 'px'); } catch (e) { } }
+  let _th;
+  const after = s => { if (s === 'L') { clearTimeout(_th); _th = setTimeout(renderThumbs, 120); } };
+  const save = (s, w) => { try { localStorage.setItem(keyOf(s), w); } catch (e) { } };
+  for (const s of ['L', 'R']) {
+    const h = $('#rsz' + s);
+    h.addEventListener('pointerdown', e => {
+      if (e.button !== 0) return; e.preventDefault(); h.setPointerCapture(e.pointerId);
+      h.classList.add('on'); document.body.classList.add('resizing');
+      const r = main.getBoundingClientRect(); let w = 0;
+      const move = ev => { w = apply(s, s === 'L' ? ev.clientX - r.left : r.right - ev.clientX); };
+      const up = () => { h.removeEventListener('pointermove', move); h.removeEventListener('pointerup', up); h.removeEventListener('pointercancel', up); h.classList.remove('on'); document.body.classList.remove('resizing'); if (w) { save(s, w); after(s); } };
+      h.addEventListener('pointermove', move); h.addEventListener('pointerup', up); h.addEventListener('pointercancel', up);
+    });
+    h.addEventListener('dblclick', () => { main.style.removeProperty(s === 'L' ? '--lw' : '--rw'); try { localStorage.removeItem(keyOf(s)); } catch (e) { } after(s); });
+    h.addEventListener('keydown', e => { // keyboard: arrow keys move the edge
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return; e.preventDefault(); e.stopPropagation();
+      const cur = parseFloat(getComputedStyle(main).getPropertyValue(s === 'L' ? '--lw' : '--rw')) || DEF[s];
+      const d = (e.key === 'ArrowRight' ? 1 : -1) * (e.shiftKey ? 40 : 10) * (s === 'L' ? 1 : -1);
+      save(s, apply(s, cur + d)); after(s);
+    });
+  }
+})();
 function refreshThumb(p) { $$(`.th[data-id="${p.id}"]`).forEach(el => drawThumb(el, el.closest('#grid') ? 2 : 1)); }
 function thumbsClick(e) {
   const th = e.target.closest('.th'); if (!th) return; const id = th.dataset.id; const i = S.pages.findIndex(p => p.id === id);
@@ -812,9 +968,21 @@ async function buildPdf(pages = S.pages, { ocrLayer = true } = {}) {
   if (fb) { try { font = await embedJP(out, fb); } catch (e) { console.warn(e); } }
   const helv = await out.embedFont(PDFLib.StandardFonts.Helvetica), helvB = await out.embedFont(PDFLib.StandardFonts.HelveticaBold);
   const outPages = out.getPages();
+  let missed = 0;
   for (let i = 0; i < pages.length; i++) {
     const p = pages[i], pg = outPages[i]; const b2u = b2uFor(p); const R = PDFLib.degrees(p.r0);
     pg.setRotation(PDFLib.degrees((p.r0 + p.rot) % 360));
+    // 白塗り: take the glyphs under each white-out out of the page itself, not just hide them
+    // (文字修正 covers only hide the original text)
+    const covers = p.objs.filter(isWo);
+    if (covers.length) {
+      const rects = covers.map(o => { const [x1, y1] = b2u(o.x, o.y), [x2, y2] = b2u(o.x + o.w, o.y + o.h); return [Math.min(x1, x2), Math.min(y1, y2), Math.max(x1, x2), Math.max(y1, y2)]; });
+      // a white-out may cover a picture or blank space: only count it as missed if text was seen under it
+      let items = []; try { await getPageText(p); items = S.srcs[p.src].txt?.[p.idx] || []; } catch (e) { }
+      const hasText = covers.map(o => items.some(t => { const cx = t.x + t.w / 2, cy = t.y + t.h / 2; return t.s.trim() && cx >= o.x && cx <= o.x + o.w && cy >= o.y && cy <= o.y + o.h; }));
+      try { const r = await RD.redactPage(out, pg, rects); missed += hasText.filter((h, k) => h && (r.failed || !r.hits[k])).length; }
+      catch (e) { console.warn('redact', e); missed += hasText.filter(Boolean).length; }
+    }
     const pickFont = (s, bold) => isAnsi(s) ? (bold ? helvB : helv) : font;
     const textObjs = p.objs.filter(o => o.t === 'text' && o.text && pickFont(o.text, o.b));
     const rasterObjs = p.objs.filter(o => o.t !== 'note' && !(o.t === 'text' && textObjs.includes(o) && !o.cw));
@@ -850,6 +1018,7 @@ async function buildPdf(pages = S.pages, { ocrLayer = true } = {}) {
       annots.push(ref);
     }
   }
+  if (missed) warn.push(`白塗りした${missed}か所で下の文字をPDFから取り除けませんでした（塗りつぶして隠してあります）`);
   if (needJP && !font) warn.push('日本語フォントを取得できなかったため、日本語の文字は画像として保存しました（OCR文字層は英数字のみ）');
   out.setProducer('PDF工房'); out.setModificationDate(new Date());
   const bytes = await out.save({ updateFieldAppearances: false });
@@ -901,7 +1070,7 @@ document.addEventListener('keydown', e => {
   if (e.ctrlKey || e.metaKey || e.altKey) return;
   if ((k === 'delete' || k === 'backspace') && S.osel) { e.preventDefault(); delSel(); return; }
   if (k === 'escape') { selectObj(null); setTool('select'); return; }
-  const map = { v: 'select', t: 'text', e: 'edittext', h: 'highlight', p: 'ink', c: 'note' };
+  const map = { v: 'select', t: 'text', e: 'edittext', h: 'highlight', p: 'ink', x: 'eraser', c: 'note' };
   if (map[k] && S.mode === 'edit') setTool(map[k]);
   if (S.mode === 'edit' && (k === 'pagedown' || k === 'arrowright' && !S.osel)) { e.preventDefault(); scrollToPage(Math.min(S.pages.length - 1, S.cur + 1)); }
   if (S.mode === 'edit' && (k === 'pageup' || k === 'arrowleft' && !S.osel)) { e.preventDefault(); scrollToPage(Math.max(0, S.cur - 1)); }

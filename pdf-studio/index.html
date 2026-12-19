@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>PDF工房</title>
-<meta name="claude:search" content="ブラウザだけで動くPDFの閲覧・編集アプリ。PDFを開いてテキストや画像の追加・修正、注釈やスタンプ、フォーム入力、ページの結合・分割・並べ替え・回転・削除ができる。Word・Excel・PowerPoint・画像・HTMLとの相互変換、OCRによる検索可能化、2つのPDFの差分比較、レビュー用リンク共有にも対応。Acrobatのような白黒基調のデスクトップ型ツール画面。">
+<meta name="claude:search" content="ブラウザだけで動くPDFの閲覧・編集アプリ。PDFを開いてテキストや画像の追加・修正、ハイライトや手書き・コメントなどの注釈、フォーム入力、ページの結合・分割・並べ替え・回転・削除ができる。Word・Excel・PowerPoint・画像・HTMLとの相互変換、OCRによる検索可能化、2つのPDFの差分比較、レビュー用リンク共有にも対応。Acrobatのような白黒基調のデスクトップ型ツール画面。">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;500;700&family=Noto+Sans+JP:wght@400;500;700&display=swap">
@@ -44,16 +44,37 @@
     <button data-t="whiteout" title="白で塗りつぶして消す">白塗り</button>
     <button data-t="box" title="枠で囲む">枠</button>
     <button data-t="ink" title="手書き (P)">ペン</button>
-    <button data-t="stamp" title="スタンプ">スタンプ</button>
-    <button data-t="sign" title="署名を書いて配置">署名</button>
+    <button data-t="eraser" title="ペンの線を消す (X)">消しゴム</button>
     <button data-t="note" title="付箋コメント (C)">コメント</button>
   </div>
   <div class="opts" id="opts">
-    <label>色 <input type="color" id="oColor" value="#d01c1c"></label>
+    <label id="oColorL">色 <input type="color" id="oColor" value="#d01c1c"></label>
+    <div class="hlpal" id="oHl" role="radiogroup" aria-label="ハイライトの色" hidden>
+      <button type="button" data-c="#ffe600" class="on" title="黄" aria-label="黄" style="--c:#ffe600"></button>
+      <button type="button" data-c="#7ee081" title="緑" aria-label="緑" style="--c:#7ee081"></button>
+      <button type="button" data-c="#7cc8ff" title="青" aria-label="青" style="--c:#7cc8ff"></button>
+      <button type="button" data-c="#ff8fc7" title="ピンク" aria-label="ピンク" style="--c:#ff8fc7"></button>
+      <button type="button" data-c="#ffb347" title="オレンジ" aria-label="オレンジ" style="--c:#ffb347"></button>
+      <button type="button" data-c="#c3a6ff" title="紫" aria-label="紫" style="--c:#c3a6ff"></button>
+    </div>
+    <div class="hlpal" id="oPen" role="radiogroup" aria-label="文字・ペン・枠の色" hidden>
+      <button type="button" data-c="#111111" title="黒" aria-label="黒" style="--c:#111111"></button>
+      <button type="button" data-c="#d01c1c" class="on" title="赤" aria-label="赤" style="--c:#d01c1c"></button>
+      <button type="button" data-c="#1a4fd6" title="青" aria-label="青" style="--c:#1a4fd6"></button>
+      <button type="button" data-c="#1f9d3a" title="緑" aria-label="緑" style="--c:#1f9d3a"></button>
+      <button type="button" data-c="#f08a00" title="オレンジ" aria-label="オレンジ" style="--c:#f08a00"></button>
+      <button type="button" data-c="#8a3ad6" title="紫" aria-label="紫" style="--c:#8a3ad6"></button>
+    </div>
+    <div class="hlpal" id="oWo" role="radiogroup" aria-label="白塗りの色" hidden>
+      <button type="button" data-c="#ffffff" class="on" title="白" aria-label="白" style="--c:#ffffff"></button>
+      <button type="button" data-c="#fbf6e6" title="クリーム" aria-label="クリーム" style="--c:#fbf6e6"></button>
+      <button type="button" data-c="#e8f0fb" title="薄い青" aria-label="薄い青" style="--c:#e8f0fb"></button>
+      <button type="button" data-c="#e3e3e3" title="薄い灰色" aria-label="薄い灰色" style="--c:#e3e3e3"></button>
+      <button type="button" data-c="#9e9e9e" title="灰色" aria-label="灰色" style="--c:#9e9e9e"></button>
+      <button type="button" data-c="#111111" title="黒" aria-label="黒" style="--c:#111111"></button>
+    </div>
+    <select id="oErase" aria-label="消しゴムの種類" hidden><option value="part">なぞった部分だけ消す</option><option value="stroke">線ごと消す</option></select>
     <label>サイズ <input type="range" id="oSize" min="6" max="48" value="14"><span id="oSizeV">14</span></label>
-    <select id="oStamp" aria-label="スタンプの種類">
-      <option>承認</option><option>確認済</option><option>却下</option><option>社外秘</option><option>至急</option><option>DRAFT</option><option>APPROVED</option>
-    </select>
     <button id="oDel" title="選択中の注釈を削除 (Delete)">削除</button>
   </div>
   <div class="zoom">
@@ -66,6 +87,8 @@
 </div>
 
 <main id="main">
+  <div class="rsz" id="rszL" role="separator" aria-orientation="vertical" aria-label="左のサイドバーの幅（ドラッグで変更・ダブルクリックで元に戻す）" title="ドラッグで幅を変更／ダブルクリックで元に戻す" tabindex="0"></div>
+  <div class="rsz" id="rszR" role="separator" aria-orientation="vertical" aria-label="右のサイドバーの幅（ドラッグで変更・ダブルクリックで元に戻す）" title="ドラッグで幅を変更／ダブルクリックで元に戻す" tabindex="0"></div>
   <aside class="thumbs" id="thumbsPane">
     <div class="orgbar">
       <button id="aRotL" title="選択ページを左に回転">⟲</button>
@@ -111,6 +134,8 @@
         <p class="hint">スキャンPDFや画像の文字を読み取り、検索できるようにします。保存時には見えない文字層として埋め込みます。</p>
         <label class="row">対象 <select id="ocrScope"><option value="cur">表示中のページ</option><option value="all">すべてのページ</option><option value="notext">文字のないページだけ</option></select></label>
         <label class="row">読み取り方式 <select id="ocrEngine"></select></label>
+        <label class="row" data-tess>精度 <select id="ocrMode"><option value="best">精度優先（複数の方法で読み比べ）</option><option value="fast">速さ優先（1回だけ読む）</option></select></label>
+        <label class="row" data-tess>文字の向き <select id="ocrDir"><option value="h">横書き</option><option value="v">縦書き</option></select></label>
         <button id="ocrRun" class="wide">OCRを実行</button>
         <div id="ocrOut" class="ocrout"></div>
       </section>
@@ -126,10 +151,10 @@
 <dialog id="dlg"><form method="dialog" id="dlgForm"><h2 id="dlgT"></h2><div id="dlgB"></div><div class="dlgbtn"><button value="cancel" id="dlgNo">キャンセル</button><button value="ok" id="dlgOk" class="primary">OK</button></div></form></dialog>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
 <script src="core.js"></script>
+<script src="redact.js"></script>
 <script src="convert.js"></script>
 <script src="extras.js"></script>
 </body>

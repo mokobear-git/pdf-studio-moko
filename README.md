@@ -14,6 +14,7 @@
 | `pdf-studio/index.html` | 画面 |
 | `pdf-studio/style.css` | 見た目 |
 | `pdf-studio/core.js` | 状態・表示・編集ツール・ページ整理・PDF保存 |
+| `pdf-studio/redact.js` | 白塗りの下の文字をPDFの内容から取り除く |
 | `pdf-studio/convert.js` | Office・画像・HTMLとの変換 |
 | `pdf-studio/extras.js` | 検索・フォーム・OCR・比較・共有・サンプル文書・起動処理 |
 | `pdf-studio/fonts/` | 保存時に埋め込む日本語フォント BIZ UDPゴシック（SIL OFL、`OFL.txt`） |

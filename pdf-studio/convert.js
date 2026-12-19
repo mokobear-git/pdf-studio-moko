@@ -322,7 +322,7 @@ const EXPORT = [
   { k: 'jpg', f: 'JPG', t: '画像（JPG）', d: '軽いファイルサイズ。複数ページはZIPに。' },
   { k: 'html', f: 'HTML', t: 'Webページ', d: 'ページ画像と本文テキストを1つのHTMLに。' },
   { k: 'txt', f: 'TXT', t: 'テキスト', d: '本文とOCR結果をプレーンテキストで。' },
-  { k: 'pdf', f: 'PDF', t: '編集を反映したPDF', d: '注釈・スタンプ・フォーム・OCR文字層ごと保存。' }
+  { k: 'pdf', f: 'PDF', t: '編集を反映したPDF', d: '注釈・フォーム・OCR文字層ごと保存。' }
 ];
 function renderConv() {
   $('#conv').innerHTML = `<h2>変換</h2><p class="lead">Office文書・画像・HTMLからPDFを作り、PDFを各形式に書き出します。変換はすべてこのブラウザの中で行い、ファイルを外部に送りません。</p>

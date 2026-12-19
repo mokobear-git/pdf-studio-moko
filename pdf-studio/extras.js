@@ -3,7 +3,7 @@
 
 /* ---------- search ---------- */
 const SR = { q: '', hits: [], cur: -1 };
-function indexText() { (async () => { for (const p of S.pages.slice()) { try { await getPageText(p); } catch (e) { } } if ($('#q').value.trim()) doSearch(); })(); }
+function indexText() { setTimeout(async () => { for (const p of S.pages.slice()) { while (!renderIdle()) await sleep(400); try { await getPageText(p); } catch (e) { } } if ($('#q').value.trim()) doSearch(); }, 800); } // deferred so the first pages render first
 let _sq;
 $('#q').addEventListener('input', () => { clearTimeout(_sq); _sq = setTimeout(doSearch, 220); });
 $('#q').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); if (SR.hits.length) goHit((SR.cur + (e.shiftKey ? -1 : 1) + SR.hits.length) % SR.hits.length); } });
@@ -69,9 +69,63 @@ function fillEngines() {
   if (IN_CLAUDE) o.push('<option value="claude">Claude（画像から読み取り）</option>');
   o.push('<option value="tess">端末内で認識（Tesseract・日本語＋英語）</option>');
   $('#ocrEngine').innerHTML = o.join('');
+  const sync = () => $$('[data-tess]').forEach(el => el.hidden = $('#ocrEngine').value !== 'tess');
+  $('#ocrEngine').onchange = sync; sync();
 }
 const JA = '[\\u3000-\\u30ff\\u3400-\\u9fff\\uff00-\\uffef]';
 const fixJa = s => s.replace(new RegExp(`(${JA})\\s+`, 'g'), '$1').replace(new RegExp(`\\s+(?=${JA})`, 'g'), '').trim();
+/* Japanese clean-up after recognition: fixes the look-alike mix-ups Tesseract makes most often */
+const OCR_KATA = 'ァ-ヺー', OCR_HIRA = 'ぁ-ゖ', OCR_KAN = '\\u4e00-\\u9fff々〆', OCR_NUMK = '〇一二三四五六七八九十百千万億';
+const postJa = s => {
+  const kata = `[${OCR_KATA}]`, kan = `[${OCR_KAN}]`, any = `${OCR_KATA}${OCR_HIRA}${OCR_KAN}`;
+  s = s.replace(/[\uff66-\uff9f]+/g, m => m.normalize('NFKC')); // half-width katakana → full-width
+  s = s.replace(new RegExp(`(^|[^${OCR_KATA}${OCR_HIRA}])ー+`, 'g'), (m, a) => a + '一'.repeat(m.length - a.length)); // ー only follows kana
+  const toKata = { '口': 'ロ', '力': 'カ', '工': 'エ', '二': 'ニ', '八': 'ハ', '夕': 'タ', '卜': 'ト', '一': 'ー' }, toKan = { 'ロ': '口', 'カ': '力', 'エ': '工', 'ニ': '二', 'ハ': '八', 'タ': '夕' };
+  s = s.replace(new RegExp(`(?<=${kata})[口力工二八夕卜一](?=${kata}|$|[^${OCR_KAN}${OCR_HIRA}])`, 'g'), c => toKata[c]);
+  s = s.replace(new RegExp(`(?<=${kan})[ロカエニハタ](?=${kan})`, 'g'), c => toKan[c]);
+  s = s.replace(new RegExp(`[こニ](?=[${OCR_NUMK}])|(?<=[${OCR_NUMK}])[こニ]`, 'g'), '二');
+  s = s.replace(new RegExp(`(?<=[${any}])[,，](?=.)`, 'g'), '、').replace(new RegExp(`(?<=[${any}])[.．](?=$|[${any}「」])`, 'g'), '。');
+  return s;
+};
+/* image clean-up before recognition: greyscale + contrast stretch (1st–99th percentile) */
+function ocrPrep(cv) {
+  const x = cv.getContext('2d'), id = x.getImageData(0, 0, cv.width, cv.height), a = id.data, n = a.length / 4, hist = new Uint32Array(256), g = new Uint8Array(n);
+  for (let i = 0, j = 0; i < a.length; i += 4, j++) { const v = (a[i] * 299 + a[i + 1] * 587 + a[i + 2] * 114) / 1000 | 0; g[j] = v; hist[v]++; }
+  let lo = 0, hi = 255, acc = 0;
+  for (let v = 0; v < 256; v++) { acc += hist[v]; if (acc > n * 0.01) { lo = v; break; } }
+  acc = 0; for (let v = 255; v >= 0; v--) { acc += hist[v]; if (acc > n * 0.01) { hi = v; break; } }
+  const k = 255 / Math.max(1, hi - lo);
+  for (let i = 0, j = 0; i < a.length; i += 4, j++) { const v = Math.max(0, Math.min(255, (g[j] - lo) * k)); a[i] = a[i + 1] = a[i + 2] = v; }
+  x.putImageData(id, 0, 0); return cv;
+}
+// page image as the user sees it (their rotation applied), and a mapping of its boxes back to the unrotated page
+async function ocrImage(p, scale) {
+  const cv = await renderPageImage(p, scale, { objs: false });
+  const back = (X, Y) => { switch (p.rot) { case 90: return [Y, 1 - X]; case 180: return [1 - X, 1 - Y]; case 270: return [1 - Y, X]; default: return [X, Y]; } };
+  const box = (x0, y0, x1, y1) => { const a = back(x0 / cv.width, y0 / cv.height), b = back(x1 / cv.width, y1 / cv.height); return { x: Math.min(a[0], b[0]), y: Math.min(a[1], b[1]), w: Math.abs(b[0] - a[0]), h: Math.abs(b[1] - a[1]) }; };
+  return { cv, box };
+}
+async function tessPass(worker, p, { dpi = 300, psm = '3' }) {
+  const sc = Math.min(dpi / 72, 5000 / Math.max(p.w, p.h));
+  const { cv, box } = await ocrImage(p, sc); ocrPrep(cv);
+  await worker.setParameters({ tessedit_pageseg_mode: psm, preserve_interword_spaces: '1', user_defined_dpi: String(Math.round(sc * 72)) });
+  const { data } = await worker.recognize(cv);
+  return data.lines.map(l => ({ s: fixJa(l.text), conf: l.confidence, ...box(l.bbox.x0, l.bbox.y0, l.bbox.x1, l.bbox.y1) })).filter(l => l.s);
+}
+// several readings of one page: keep the most confident one, then add lines only the others found
+const ocrJunk = l => /^[\s|｜_\-—–ー=~.:;,'"`!！\/\\()\[\]{}<>]*$/.test(l.s) || (l.conf < 35 && [...l.s].length <= 3);
+const ocrScore = ls => ls.reduce((t, l) => t + [...l.s].length * Math.max(0, l.conf - 30) / 70, 0);
+function ocrMerge(cands) {
+  const area = b => b.w * b.h, ov = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x)) * Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y));
+  cands = cands.map(c => c.filter(l => !ocrJunk(l)));
+  const best = cands.slice().sort((a, b) => ocrScore(b) - ocrScore(a))[0] || []; const out = best.slice();
+  for (const c of cands) if (c !== best) for (const l of c) if (l.conf >= 60 && !out.some(o => ov(o, l) > 0.3 * Math.min(area(o), area(l)))) out.push(l);
+  return out;
+}
+const OCR_PASSES = {
+  h: { best: [{ dpi: 300, psm: '3' }, { dpi: 300, psm: '11' }, { dpi: 200, psm: '3' }], fast: [{ dpi: 300, psm: '3' }] },
+  v: { best: [{ dpi: 300, psm: '5' }, { dpi: 300, psm: '3' }, { dpi: 200, psm: '5' }], fast: [{ dpi: 300, psm: '5' }] }
+};
 $('#ocrRun').onclick = () => runOcr();
 async function runOcr() {
   const scope = $('#ocrScope').value; let targets = scope === 'cur' ? [S.pages[S.cur]] : S.pages.slice();
@@ -83,10 +137,13 @@ async function runOcr() {
   const before = snap(); let doneN = 0; const out = [];
   try {
     let worker = null, sample = null;
+    const dir = $('#ocrDir').value === 'v' ? 'v' : 'h', passes = OCR_PASSES[dir][$('#ocrMode').value === 'fast' ? 'fast' : 'best'];
+    let passK = 0;
     if (engine === 'tess') {
       busy('OCRエンジンを準備中（初回は言語データの取得に時間がかかります）…', 0.02);
       await need('tess');
-      worker = await Tesseract.createWorker(['jpn', 'eng'], 1, { logger: m => { if (m.status === 'recognizing text') busy(`文字を認識中 ${doneN + 1}/${targets.length}`, (doneN + m.progress) / targets.length); } });
+      const label = () => `文字を認識中 ${doneN + 1}/${targets.length}ページ` + (passes.length > 1 ? `（読み比べ ${passK + 1}/${passes.length}）` : '');
+      worker = await Tesseract.createWorker(dir === 'v' ? ['jpn_vert', 'jpn'] : ['jpn', 'eng'], 1, { logger: m => { if (m.status === 'recognizing text') busy(label(), (doneN + (passK + m.progress) / passes.length) / targets.length); } });
     } else {
       sample = await window.claude.use('sample');
       if (!sample) throw new Error('この表示ではClaudeを使えません');
@@ -96,16 +153,19 @@ async function runOcr() {
     for (const p of targets) {
       if (stop) break;
       busy(`ページを読み取り中 ${doneN + 1}/${targets.length}`, doneN / targets.length);
-      const cv = await renderPageImage(p, engine === 'tess' ? 2.4 : Math.min(2.2, 1600 / Math.max(p.w, p.h)), { noRot: true, objs: false });
       let lines = [];
       if (worker) {
-        const { data } = await worker.recognize(cv);
-        lines = data.lines.map(l => ({ s: fixJa(l.text), x: l.bbox.x0 / cv.width, y: l.bbox.y0 / cv.height, w: (l.bbox.x1 - l.bbox.x0) / cv.width, h: (l.bbox.y1 - l.bbox.y0) / cv.height })).filter(l => l.s);
+        const cands = [];
+        for (passK = 0; passK < passes.length && !stop; passK++) cands.push(await tessPass(worker, p, passes[passK]));
+        if (stop && !cands.length) break;
+        lines = ocrMerge(cands).map(l => ({ s: postJa(l.s), x: l.x, y: l.y, w: l.w, h: l.h })).filter(l => l.s)
+          .sort((a, b) => dir === 'v' ? (b.x + b.w / 2) - (a.x + a.w / 2) || a.y - b.y : (a.y + a.h / 2) - (b.y + b.h / 2) || a.x - b.x);
       } else {
+        const { cv, box } = await ocrImage(p, Math.min(2.6, 2000 / Math.max(p.w, p.h)));
         const blob = await new Promise(r => cv.toBlob(r, 'image/jpeg', 0.9));
         ctl = new AbortController();
         const res = await sample.json('この画像は文書の1ページです。書かれている文字をすべて正確に読み取り、行ごとに返してください。返答はJSONのみ: {"lines":[{"text":"行の文字","box":[x0,y0,x1,y1]}]} 。boxは画像の左上を(0,0)、右下を(1000,1000)とした、その行を囲む矩形。上から読み順に並べ、表は行ごとに左から右へ。文字がなければ {"lines":[]}。', { images: [blob], signal: ctl.signal });
-        lines = (res && Array.isArray(res.lines) ? res.lines : []).map(l => { const b = (Array.isArray(l.box) ? l.box : [0, 0, 1000, 30]).map(Number); return { s: String(l.text || '').trim(), x: b[0] / 1000, y: b[1] / 1000, w: Math.max(0.01, (b[2] - b[0]) / 1000), h: Math.max(0.008, (b[3] - b[1]) / 1000) }; }).filter(l => l.s);
+        lines = (res && Array.isArray(res.lines) ? res.lines : []).map(l => { const b = (Array.isArray(l.box) ? l.box : [0, 0, 1000, 30]).map(Number); const q = box(b[0] / 1000 * cv.width, b[1] / 1000 * cv.height, b[2] / 1000 * cv.width, b[3] / 1000 * cv.height); return { s: String(l.text || '').trim(), x: q.x, y: q.y, w: Math.max(0.01, q.w), h: Math.max(0.008, q.h) }; }).filter(l => l.s);
       }
       p.ocr = lines; doneN++;
       out.push(`— p.${S.pages.indexOf(p) + 1} —\n` + lines.map(l => l.s).join('\n'));
@@ -246,7 +306,7 @@ async function renderShare() {
     html += ASSETS && DB ? `<button id="rvCreate" class="wide">レビュー用リンクを作成</button>` : `<p class="hint">${DB ? 'アップロードは編集権限のある人だけが行えます。' : 'サインインしていないため、この表示ではレビュー共有を使えません。'}</p>`;
     if (DB) html += `<div id="rvList"></div>`;
   }
-  html += `<h3 style="font-size:14px;margin:18px 0 4px">注釈データの受け渡し</h3><p class="hint">注釈・コメント・スタンプだけをJSONで書き出し、同じPDFを開いた相手が読み込めます。</p><div style="display:flex;gap:6px;flex-wrap:wrap"><button id="anExp" style="border-color:var(--line)">注釈を書き出す</button><button id="anImp" style="border-color:var(--line)">注釈を読み込む</button></div><input type="file" id="anFile" hidden accept=".json">`;
+  html += `<h3 style="font-size:14px;margin:18px 0 4px">注釈データの受け渡し</h3><p class="hint">注釈・コメントだけをJSONで書き出し、同じPDFを開いた相手が読み込めます。</p><div style="display:flex;gap:6px;flex-wrap:wrap"><button id="anExp" style="border-color:var(--line)">注釈を書き出す</button><button id="anImp" style="border-color:var(--line)">注釈を読み込む</button></div><input type="file" id="anFile" hidden accept=".json">`;
   html += `<h3 style="font-size:14px;margin:18px 0 4px">保存PDFの日本語フォント</h3><p class="hint">追加した日本語テキスト・フォーム・OCR文字層は、このフォントで検索できる文字としてPDFに埋め込みます。${fontSrc === 'user' ? '今は<b>登録したフォント</b>を使っています。' : 'アプリに同梱の<b>BIZ UDPゴシック</b>（SIL Open Font License）を使います。'}別の書体にしたい場合は .ttf / .otf を登録できます。</p><button id="fontPick" style="border-color:var(--line)">フォントファイルを登録</button>${fontSrc === 'user' ? ' <button id="fontReset" style="border-color:var(--line)">同梱フォントに戻す</button>' : ''}<input type="file" id="fontFile" hidden accept=".ttf,.otf">`;
   box.innerHTML = html;
   if (DB && !S.review && $('#rvList')) {
@@ -392,7 +452,6 @@ async function loadSample() {
   const [p1, p2] = S.pages;
   p1.objs.push({ t: 'rect', x: 0.094, y: 0.446, w: 0.812, h: 0.024, fill: '#ffe600', op: 0.4 });
   p1.objs.push({ t: 'note', x: 0.92, y: 0.448, text: '画面開発の単価の根拠を確認してください。', author: '佐藤', time: Date.now() - 3600e3 });
-  p1.objs.push({ t: 'stamp', x: 0.66, y: 0.74, w: 0.2, h: 0.05, label: '確認済', color: '#d01c1c' });
   S.forms['0|name'] = '山田 花子'; S.forms['0|company'] = 'Sample Trading Co.'; S.forms['0|course'] = 'Standard';
   renderAll(); scrollToPage(0, true);
   $('#docName').textContent = 'サンプル見積書.pdf（サンプル文書）';
@@ -404,7 +463,7 @@ async function loadSample() {
   if (await idb('readonly', st => st.count('userfont'))) fontSrc = 'user';
   try {
     if (IN_CLAUDE) caps().then(() => renderShare());
-    if (!(await route())) await loadSample();
+    if (!(await route())) { $('#docName').textContent = ''; renderAll(); }
   } catch (e) { console.error(e); toast('起動に失敗しました: ' + e.message, 8000); $('#docName').textContent = ''; renderAll(); }
   renderShare();
 })();
