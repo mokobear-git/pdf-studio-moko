@@ -210,3 +210,7 @@ dialog h2{margin:0 0 10px;font-size:20px}
 @media(max-width:1000px){main{grid-template-columns:min(var(--lw),40vw) minmax(0,1fr)}#rszL{left:min(var(--lw),40vw)}#rszR{display:none}.panel{position:fixed;right:0;top:0;bottom:0;width:min(340px,92vw);z-index:20;box-shadow:-4px 0 20px #0004;display:none}body.pan .panel{display:flex}.mob{display:inline-block}body.m-org main{grid-template-columns:minmax(0,1fr)}body.m-org .thumbs{right:0}}
 @media(max-width:640px){main{grid-template-columns:minmax(0,1fr)}.rsz{display:none}.thumbs{display:none}body.m-org .thumbs{display:flex}.docname{display:none}.modes button{min-width:0;padding:6px 10px}.tools button{padding:4px 7px}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
+/* save dialog: file name field with a fixed .pdf suffix */
+#dlgB .fnl{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+#dlgB .fnl input[type=text]{flex:1;min-width:0;width:auto}
+#dlgB .fnx{color:var(--mute)}

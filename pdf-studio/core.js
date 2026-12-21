@@ -149,7 +149,7 @@ async function fileToPdf(file) {
   if (n.endsWith('.pdf') || file.type === 'application/pdf') return new Uint8Array(await readFile(file));
   return await convertToPdf(file);
 }
-async function openFiles(files, append) {
+async function openFiles(files, append, at) {
   files = [...files]; if (!files.length) return;
   try {
     for (let i = 0; i < files.length; i++) {
@@ -157,7 +157,8 @@ async function openFiles(files, append) {
       busy(`読み込み中: ${f.name}`, i / files.length);
       const bytes = await fileToPdf(f);
       const nm = baseName(f.name) + '.pdf';
-      if (!append && i === 0) await loadAsNew(bytes, nm); else await appendBytes(bytes, f.name);
+      if (!append && i === 0) await loadAsNew(bytes, nm);
+      else { const added = await appendBytes(bytes, f.name, at); if (at != null) at += added.length; }
     }
     toast(append ? `${files.length}件を結合しました` : `${files[0].name} を開きました`);
   } catch (e) { console.error(e); toast('開けませんでした: ' + (e.message || e), 6000); }
@@ -773,14 +774,32 @@ function thumbsClick(e) {
   if (S.mode === 'edit') scrollToPage(i);
 }
 let dragId = null;
+const hasFiles = e => !!e.dataTransfer && [...e.dataTransfer.types].includes('Files');
+// where a dropped file goes: before/after the thumbnail under the pointer, or at the end when dropped on empty space
+function fileDropTarget(root, e) {
+  const th = e.target.closest('.th');
+  if (th) { const r = th.getBoundingClientRect(); const after = root.id === 'grid' ? e.clientX > r.left + r.width / 2 : e.clientY > r.top + r.height / 2; const i = S.pages.findIndex(p => p.id === th.dataset.id); return { th, after, at: i + (after ? 1 : 0) }; }
+  const last = [...root.querySelectorAll('.th')].pop();
+  return { th: last, after: true, at: S.pages.length };
+}
 function thumbsDrag(root) {
   root.addEventListener('click', thumbsClick);
   root.addEventListener('dragstart', e => { const th = e.target.closest('.th'); if (!th) return; dragId = th.dataset.id; e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', dragId); });
   root.addEventListener('dragover', e => {
+    if (!dragId && hasFiles(e)) { // a file dragged in from outside: show where it will be inserted
+      e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; $$('.th').forEach(t => t.classList.remove('drop-before', 'drop-after'));
+      const t = fileDropTarget(root, e); if (t.th) t.th.classList.add(t.after ? 'drop-after' : 'drop-before'); return;
+    }
     if (!dragId) return; const th = e.target.closest('.th'); e.preventDefault(); $$('.th').forEach(t => t.classList.remove('drop-before', 'drop-after'));
     if (th && th.dataset.id !== dragId) { const r = th.getBoundingClientRect(); const after = root.id === 'grid' ? e.clientX > r.left + r.width / 2 : e.clientY > r.top + r.height / 2; th.classList.add(after ? 'drop-after' : 'drop-before'); }
   });
   root.addEventListener('drop', e => {
+    if (!dragId && hasFiles(e)) {
+      e.preventDefault(); e.stopPropagation(); $$('.th').forEach(t => t.classList.remove('drop-before', 'drop-after'));
+      const t = fileDropTarget(root, e), files = [...e.dataTransfer.files];
+      if (S.pages.length) openFiles(files, true, t.at); else openFiles(files, false);
+      return;
+    }
     if (!dragId) return; e.preventDefault(); const th = e.target.closest('.th'); $$('.th').forEach(t => t.classList.remove('drop-before', 'drop-after'));
     if (!th || th.dataset.id === dragId) { dragId = null; return; }
     const r = th.getBoundingClientRect(); const after = root.id === 'grid' ? e.clientX > r.left + r.width / 2 : e.clientY > r.top + r.height / 2;
@@ -790,6 +809,7 @@ function thumbsDrag(root) {
     let at = S.pages.findIndex(p => p.id === th.dataset.id) + (after ? 1 : 0);
     S.pages.splice(at, 0, ...moving); dragId = null; renderAll(); toast('ページを並べ替えました');
   });
+  root.addEventListener('dragleave', e => { if (!root.contains(e.relatedTarget)) $$('.th').forEach(t => t.classList.remove('drop-before', 'drop-after')); });
   root.addEventListener('dragend', () => { dragId = null; $$('.th').forEach(t => t.classList.remove('drop-before', 'drop-after')); });
 }
 thumbsDrag($('#tlist')); thumbsDrag($('#grid'));
@@ -1027,8 +1047,14 @@ async function buildPdf(pages = S.pages, { ocrLayer = true } = {}) {
 }
 async function savePdf() {
   if (!S.pages.length) return;
+  const def = baseName(S.name) + (hist.u.length || S.srcs.length > 1 ? '_編集済' : '');
+  const dl = await dialog('PDFを保存', `<label class="fnl">ファイル名<input type="text" id="saveName" value="${esc(def)}" spellcheck="false" autocomplete="off"><span class="fnx">.pdf</span></label><p class="hint">使えない文字（\\ / : * ? " < > |）は自動で取り除きます。</p>`,
+    { ok: '保存', onOpen: d => { const i = d.querySelector('#saveName'); i.focus(); i.select(); i.addEventListener('keydown', ev => { if (ev.key === 'Enter' && !ev.isComposing) { ev.preventDefault(); $('#dlgOk').click(); } }); } });
+  if (!dl) return;
+  let nm = dl.querySelector('#saveName').value.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '').trim().replace(/\.pdf$/i, '').trim();
+  if (!nm) nm = def;
   busy('PDFを作成中…');
-  try { const b = await buildPdf(); await saveFile(new Blob([b], { type: 'application/pdf' }), baseName(S.name) + (hist.u.length ? '_編集済' : '') + '.pdf'); }
+  try { const b = await buildPdf(); await saveFile(new Blob([b], { type: 'application/pdf' }), nm + '.pdf'); }
   catch (e) { console.error(e); toast('保存に失敗しました: ' + e.message, 6000); }
   done();
 }
