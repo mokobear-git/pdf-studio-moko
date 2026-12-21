@@ -786,7 +786,7 @@ function thumbsDrag(root) {
   root.addEventListener('click', thumbsClick);
   root.addEventListener('dragstart', e => { const th = e.target.closest('.th'); if (!th) return; dragId = th.dataset.id; e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', dragId); });
   root.addEventListener('dragover', e => {
-    if (!dragId && hasFiles(e)) { // a file dragged in from outside: show where it will be inserted
+    if (hasFiles(e)) { // a file dragged in from outside: show where it will be inserted
       e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; $$('.th').forEach(t => t.classList.remove('drop-before', 'drop-after'));
       const t = fileDropTarget(root, e); if (t.th) t.th.classList.add(t.after ? 'drop-after' : 'drop-before'); return;
     }
@@ -794,7 +794,7 @@ function thumbsDrag(root) {
     if (th && th.dataset.id !== dragId) { const r = th.getBoundingClientRect(); const after = root.id === 'grid' ? e.clientX > r.left + r.width / 2 : e.clientY > r.top + r.height / 2; th.classList.add(after ? 'drop-after' : 'drop-before'); }
   });
   root.addEventListener('drop', e => {
-    if (!dragId && hasFiles(e)) {
+    if (hasFiles(e)) {
       e.preventDefault(); e.stopPropagation(); $$('.th').forEach(t => t.classList.remove('drop-before', 'drop-after'));
       const t = fileDropTarget(root, e), files = [...e.dataTransfer.files];
       if (S.pages.length) openFiles(files, true, t.at); else openFiles(files, false);
@@ -1108,6 +1108,6 @@ document.addEventListener('keydown', e => {
   }
 });
 ['dragover', 'drop'].forEach(ev => view.addEventListener(ev, e => {
-  if (dragId || !e.dataTransfer || ![...e.dataTransfer.types].includes('Files')) return;
+  if (!hasFiles(e)) return;
   e.preventDefault(); if (ev === 'drop') openFiles(e.dataTransfer.files, S.pages.length > 0 && S.mode !== 'conv' ? true : false);
 }));
