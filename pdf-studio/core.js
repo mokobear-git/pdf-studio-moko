@@ -136,12 +136,44 @@ async function loadAsNew(bytes, name) {
   S.fit = true; $('#docName').textContent = name; renderAll(); scrollToPage(0, true);
   indexText();
 }
-async function appendBytes(bytes, name, at) {
+async function appendBytes(bytes, name, at, opened, keep) {
   mark();
-  const pages = await addSource(bytes, name);
+  let pages = await addSource(bytes, name, opened);
+  if (keep) pages = keep.map(i => pages[i]);
   if (at == null) S.pages.push(...pages); else S.pages.splice(at, 0, ...pages);
   renderAll(); indexText();
   return pages;
+}
+// When a multi-page file is being merged, let the user pick which pages go in (all are selected to start with).
+// Returns the chosen page indexes, or null if cancelled.
+async function pickPages(pdf, name) {
+  const n = pdf.numPages; let obs = null, chain = Promise.resolve(), open = true;
+  const cells = Array.from({ length: n }, (_, i) => `<button type="button" class="pp on" data-i="${i}" aria-pressed="true"><canvas></canvas><span>${i + 1}</span></button>`).join('');
+  const body = `<p class="hint">${esc(name)}（全${n}ページ）から入れるページをクリックで選びます。1ページだけなら「全解除」してからクリックしてください。</p>
+    <div class="ppbar"><button type="button" data-all="1">全選択</button><button type="button" data-all="0">全解除</button><span id="ppN"></span></div><div class="ppick">${cells}</div>`;
+  const res = await dialog('入れるページを選ぶ', body, {
+    ok: '追加', onOpen: d => {
+      const all = [...d.querySelectorAll('.pp')];
+      const set = (b, v) => { b.classList.toggle('on', v); b.setAttribute('aria-pressed', v); };
+      const count = () => { const c = all.filter(b => b.classList.contains('on')).length; d.querySelector('#ppN').textContent = `${c}ページ選択中`; $('#dlgOk').disabled = !c; };
+      d.querySelector('.ppbar').onclick = e => { const b = e.target.closest('[data-all]'); if (!b) return; all.forEach(x => set(x, b.dataset.all === '1')); count(); };
+      d.querySelector('.ppick').onclick = e => { const b = e.target.closest('.pp'); if (!b) return; set(b, !b.classList.contains('on')); count(); };
+      count();
+      obs = new IntersectionObserver(es => es.forEach(e => {
+        if (!e.isIntersecting) return; obs.unobserve(e.target);
+        chain = chain.then(async () => {
+          if (!open) return;
+          const pg = await pdf.getPage(+e.target.dataset.i + 1), v1 = pg.getViewport({ scale: 1 }), vp = pg.getViewport({ scale: 240 / Math.max(v1.width, v1.height) });
+          const cv = e.target.querySelector('canvas'); cv.width = vp.width; cv.height = vp.height;
+          await pg.render({ canvasContext: cv.getContext('2d'), viewport: vp }).promise;
+        }).catch(err => console.warn(err));
+      }), { root: d.querySelector('.ppick'), rootMargin: '200px 0px' });
+      all.forEach(b => obs.observe(b));
+    }
+  });
+  open = false; obs && obs.disconnect(); $('#dlgOk').disabled = false;
+  await chain;
+  return res ? [...res.querySelectorAll('.pp.on')].map(b => +b.dataset.i) : null;
 }
 // Turn any supported file into PDF bytes (via convert.js)
 async function fileToPdf(file) {
@@ -151,6 +183,7 @@ async function fileToPdf(file) {
 }
 async function openFiles(files, append, at) {
   files = [...files]; if (!files.length) return;
+  let added_ = 0;
   try {
     for (let i = 0; i < files.length; i++) {
       const f = files[i];
@@ -158,9 +191,18 @@ async function openFiles(files, append, at) {
       const bytes = await fileToPdf(f);
       const nm = baseName(f.name) + '.pdf';
       if (!append && i === 0) await loadAsNew(bytes, nm);
-      else { const added = await appendBytes(bytes, f.name, at); if (at != null) at += added.length; }
+      else {
+        const pdf = await openPdfBytes(bytes); let keep = null;
+        if (pdf.numPages > 1) {
+          done(); keep = await pickPages(pdf, f.name);
+          if (!keep) { pdf.destroy(); continue; }
+          busy(`読み込み中: ${f.name}`, i / files.length);
+        }
+        const added = await appendBytes(bytes, f.name, at, pdf, keep); if (at != null) at += added.length;
+      }
+      added_++;
     }
-    toast(append ? `${files.length}件を結合しました` : `${files[0].name} を開きました`);
+    if (added_) toast(append ? `${added_}件を結合しました` : `${files[0].name} を開きました`);
   } catch (e) { console.error(e); toast('開けませんでした: ' + (e.message || e), 6000); }
   done();
 }

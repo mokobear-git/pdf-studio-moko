@@ -214,3 +214,9 @@ dialog h2{margin:0 0 10px;font-size:20px}
 #dlgB .fnl{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 #dlgB .fnl input[type=text]{flex:1;min-width:0;width:auto}
 #dlgB .fnx{color:var(--mute)}
+/* page picker when merging a multi-page file */
+.ppbar{display:flex;gap:8px;align-items:center;margin:0 0 8px;font-size:14px}
+.ppick{display:grid;grid-template-columns:repeat(auto-fill,minmax(110px,1fr));gap:8px;max-height:50vh;overflow:auto;padding:4px}
+.ppick .pp{display:flex;flex-direction:column;align-items:center;justify-content:flex-end;gap:4px;padding:6px;border:3px solid var(--line);border-radius:8px;background:transparent;opacity:.55}
+.ppick .pp.on{border-color:var(--ink);opacity:1}
+.ppick canvas{width:auto;height:auto;max-width:100%;max-height:120px;min-height:40px;background:#fff}
