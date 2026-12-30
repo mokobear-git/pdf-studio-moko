@@ -144,12 +144,12 @@ async function appendBytes(bytes, name, at, opened, keep) {
   renderAll(); indexText();
   return pages;
 }
-// When a multi-page file is being merged, let the user pick which pages go in (all are selected to start with).
+// When a multi-page file is being merged, let the user pick which pages go in (none are selected to start with).
 // Returns the chosen page indexes, or null if cancelled.
 async function pickPages(pdf, name) {
   const n = pdf.numPages; let obs = null, chain = Promise.resolve(), open = true;
-  const cells = Array.from({ length: n }, (_, i) => `<button type="button" class="pp on" data-i="${i}" aria-pressed="true"><canvas></canvas><span>${i + 1}</span></button>`).join('');
-  const body = `<p class="hint">${esc(name)}（全${n}ページ）から入れるページをクリックで選びます。1ページだけなら「全解除」してからクリックしてください。</p>
+  const cells = Array.from({ length: n }, (_, i) => `<button type="button" class="pp" data-i="${i}" aria-pressed="false"><canvas></canvas><span>${i + 1}</span></button>`).join('');
+  const body = `<p class="hint">${esc(name)}（全${n}ページ）から入れるページをクリックで選びます（もう一度クリックで解除）。全部入れるときは「全選択」を押してください。</p>
     <div class="ppbar"><button type="button" data-all="1">全選択</button><button type="button" data-all="0">全解除</button><span id="ppN"></span></div><div class="ppick">${cells}</div>`;
   const res = await dialog('入れるページを選ぶ', body, {
     ok: '追加', onOpen: d => {
@@ -163,7 +163,7 @@ async function pickPages(pdf, name) {
         if (!e.isIntersecting) return; obs.unobserve(e.target);
         chain = chain.then(async () => {
           if (!open) return;
-          const pg = await pdf.getPage(+e.target.dataset.i + 1), v1 = pg.getViewport({ scale: 1 }), vp = pg.getViewport({ scale: 240 / Math.max(v1.width, v1.height) });
+          const pg = await pdf.getPage(+e.target.dataset.i + 1), v1 = pg.getViewport({ scale: 1 }), vp = pg.getViewport({ scale: 720 / Math.max(v1.width, v1.height) });
           const cv = e.target.querySelector('canvas'); cv.width = vp.width; cv.height = vp.height;
           await pg.render({ canvasContext: cv.getContext('2d'), viewport: vp }).promise;
         }).catch(err => console.warn(err));
